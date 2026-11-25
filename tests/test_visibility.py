@@ -37,13 +37,14 @@ def test_member_view_has_no_note_no_reason_no_actor_ids(client):
 
 
 def test_member_cannot_see_another_members_request(client):
+    # 404, not 403: the response must not confirm the request exists.
     resp = client.get("/requests/req-seed-decided", headers=MEMBER_CASEY)
-    assert resp.status_code == 403
+    assert resp.status_code == 404
 
 
 def test_member_cannot_see_audit_trail(client):
     resp = client.get("/requests/req-seed-decided/audit", headers=MEMBER_JORDAN)
-    assert resp.status_code == 403
+    assert resp.status_code == 404
 
 
 def test_office_sees_only_its_own_submissions(client):
@@ -54,8 +55,9 @@ def test_office_sees_only_its_own_submissions(client):
 
 
 def test_office_cannot_see_another_practices_request(client):
+    # 404, not 403: the response must not confirm the request exists.
     resp = client.get("/requests/req-seed-queued", headers=OFFICE_HARBOR)
-    assert resp.status_code == 403
+    assert resp.status_code == 404
 
 
 def test_office_sees_denial_reason(client):
@@ -89,7 +91,7 @@ def test_reviewer_sees_queue_and_own_claims_only(client):
     request_id = submit_and_get_id(client, OFFICE_ALOHA, patient_id="p-005")
     client.post(f"/requests/{request_id}/claim", headers=REVIEWER_1)
     resp = client.get(f"/requests/{request_id}", headers=REVIEWER_2)
-    assert resp.status_code == 403
+    assert resp.status_code == 404
 
 
 def test_reviewer_can_read_request_they_claimed(client):

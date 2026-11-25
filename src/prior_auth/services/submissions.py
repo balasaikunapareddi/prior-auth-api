@@ -8,24 +8,38 @@ them resubmit to discover the next one.
 
 Validation order (all of it runs, so the office gets the full list):
 
-1. Patient exists and is linked to the caller's practice.
+1. Patient is available to the caller's practice. One error code
+   (``PATIENT_NOT_AVAILABLE``) covers both "no such patient" and "not
+   linked to your practice" — the API must not let an office probe
+   which patient IDs exist.
 2. At least one procedure; each code is a real CPT (5 digits) or HCPCS
-   (one letter + 4 digits) shape; units are a positive integer.
+   (one letter + 4 digits) shape; units are a positive integer; the
+   same code must not appear twice in one submission (combine the
+   units instead).
 3. Units over 30 are almost always a typo. Reject unless the office
    sets ``units_confirmed`` on that procedure — the escape hatch for the
    rare case where 40 units is genuinely right.
 4. Exactly one ICD-10 diagnosis, in ICD-10 shape.
-5. Date of service: not in the past and not more than a year out,
-   judged in the practice's local timezone (Maine to Hawaii — a date
-   that is still today in Honolulu is already yesterday in Portland).
-6. The patient must have active coverage on the date of service.
+5. Date of service: not in the past and not more than a calendar year
+   out, judged in the practice's local timezone (Maine to Hawaii — a
+   date that is still today in Honolulu is already yesterday in
+   Portland).
+6. The patient must have active coverage on the date of service. This
+   check runs even when the date itself has an error, so the office
+   gets the full picture in one round trip.
+
+Code validation is shape-only: ``72148`` passes, ``00000`` passes
+too, because there is no CPT/ICD-10 reference table in this service.
+Authorizing a code that doesn't exist is a real gap — the production
+version should validate against a reference table (see README,
+"Decisions and assumptions").
 
 Every attempt — accepted or rejected — is recorded in
 ``SubmissionAttempt`` so the support desk can find it later.
 """
 
 import re
-from datetime import date, timedelta
+from datetime import date
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
@@ -42,8 +56,16 @@ HCPCS_RE = re.compile(r"^[A-Za-z]\d{4}$")
 ICD10_RE = re.compile(r"^[A-Za-z][0-9]{2}(\.[A-Za-z0-9]{1,4})?$")
 
 MAX_UNITS_WITHOUT_CONFIRMATION = 30
-MAX_PROCEDURES = 20
-MAX_DAYS_OUT = 365
+
+
+def one_year_out(today: date) -> date:
+    """The latest acceptable date of service: the same date next year
+    (a calendar year, not 365 days — across Feb 29 a year is 366 days).
+    Feb 29 clamps to Feb 28."""
+    try:
+        return date(today.year + 1, today.month, today.day)
+    except ValueError:
+        return date(today.year + 1, 2, 28)
 
 
 def _err(field: str, code: str, message: str, fix: str) -> dict:
@@ -68,16 +90,7 @@ def validate_submission(
         raise ApiError(403, "NO_PRACTICE", "This provider-office user is not linked to a practice.")
 
     patient = session.get(Patient, payload.patient_id)
-    if patient is None:
-        errors.append(
-            _err(
-                "patient_id",
-                "PATIENT_NOT_FOUND",
-                f"No patient exists with ID '{payload.patient_id}'.",
-                "Check the patient ID — it must match a patient in our system.",
-            )
-        )
-
+    linked = None
     if patient is not None:
         linked = session.execute(
             select(PatientPracticeLink).where(
@@ -85,20 +98,34 @@ def validate_submission(
                 PatientPracticeLink.practice_id == practice.id,
             )
         ).scalar_one_or_none()
-        if linked is None:
-            errors.append(
-                _err(
-                    "patient_id",
-                    "PATIENT_NOT_LINKED",
-                    f"Patient '{patient.id}' is not linked to your practice '{practice.name}'.",
-                    "Submit requests only for patients linked to your practice. "
-                    "Ask the practice admin to link the patient first.",
-                )
+    if patient is None or linked is None:
+        # One code for both cases, deliberately: the response must not
+        # reveal whether the patient exists or is merely unlinked.
+        errors.append(
+            _err(
+                "patient_id",
+                "PATIENT_NOT_AVAILABLE",
+                f"Patient '{payload.patient_id}' is not available for submission "
+                f"from your practice '{practice.name}'.",
+                "Check the patient ID, and ask the practice admin to confirm "
+                "the patient is linked to your practice.",
             )
+        )
 
+    seen_codes: set[str] = set()
     for i, proc in enumerate(payload.procedures):
         field = f"procedures[{i}]"
         code = proc.code.strip().upper()
+        if code in seen_codes:
+            errors.append(
+                _err(
+                    f"{field}.code",
+                    "DUPLICATE_PROCEDURE",
+                    f"Procedure '{code}' appears twice in this submission.",
+                    "Combine the units into a single line for this procedure.",
+                )
+            )
+        seen_codes.add(code)
         if not (CPT_RE.match(code) or HCPCS_RE.match(code)):
             errors.append(
                 _err(
@@ -144,6 +171,7 @@ def validate_submission(
     # Date rules are judged in the practice's local timezone.
     today_local = clock.now_utc().astimezone(ZoneInfo(practice.timezone)).date()
     dos: date = payload.date_of_service
+    latest = one_year_out(today_local)
     if dos < today_local:
         errors.append(
             _err(
@@ -155,28 +183,32 @@ def validate_submission(
                 "not prior authorization. Submit a future date of service.",
             )
         )
-    elif dos > today_local + timedelta(days=MAX_DAYS_OUT):
+    elif dos > latest:
         errors.append(
             _err(
                 "date_of_service",
                 "DATE_TOO_FAR_OUT",
                 f"Date of service {dos} is more than a year out "
-                f"(latest accepted date is {today_local + timedelta(days=MAX_DAYS_OUT)}).",
+                f"(latest accepted date is {latest}).",
                 "Submit the request closer to the planned date of service.",
             )
         )
 
-    # Coverage must be active on the date of service — but only check it
-    # when the date itself is usable, so a bad date doesn't produce a
-    # misleading second error about coverage.
-    if patient is not None and not any(e["field"] == "date_of_service" for e in errors):
+    # Coverage must be active on the date of service. This runs even
+    # when the date itself has an error — the office deserves the full
+    # list in one round trip, and coverage against the submitted date is
+    # still meaningful information. The lookup asks "does any window
+    # cover this date" (LIMIT 1), because overlapping windows — two
+    # plans, a renewal overlap — are routine and must not crash the
+    # submission.
+    if patient is not None:
         active = session.execute(
-            select(Coverage).where(
+            select(Coverage.id).where(
                 Coverage.patient_id == patient.id,
                 Coverage.effective_from <= dos,
                 Coverage.effective_to >= dos,
-            )
-        ).scalar_one_or_none()
+            ).limit(1)
+        ).scalars().first()
         if active is None:
             errors.append(
                 _err(
@@ -252,7 +284,10 @@ def submit_request(session: Session, user: User, payload: SubmitRequestInput) ->
         {
             "patient_id": request.patient_id,
             "practice_id": request.practice_id,
-            "procedures": [{"code": p.code, "units": p.units} for p in payload.procedures],
+            "procedures": [
+                {"code": p.code, "units": p.units, "units_confirmed": p.units_confirmed}
+                for p in payload.procedures
+            ],
             "date_of_service": str(request.date_of_service),
         },
     )

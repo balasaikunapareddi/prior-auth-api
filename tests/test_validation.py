@@ -84,16 +84,20 @@ def test_coverage_boundary_dates_accepted(client):
 
 
 def test_patient_not_linked_to_practice_rejected(client):
-    # Casey Nguyen belongs to Prairie, not Harbor.
+    # Casey Nguyen belongs to Prairie, not Harbor. The error code is the
+    # same as for an unknown patient, deliberately — the API must not
+    # reveal which of the two is true.
     resp = submit(client, patient_id="p-003", date_of_service="2026-12-15")
     assert resp.status_code == 422
-    assert "PATIENT_NOT_LINKED" in error_codes(resp)
+    assert "PATIENT_NOT_AVAILABLE" in error_codes(resp)
+    assert "PATIENT_NOT_LINKED" not in error_codes(resp)
 
 
 def test_unknown_patient_rejected(client):
     resp = submit(client, patient_id="p-999", date_of_service="2026-12-15")
     assert resp.status_code == 422
-    assert "PATIENT_NOT_FOUND" in error_codes(resp)
+    assert "PATIENT_NOT_AVAILABLE" in error_codes(resp)
+    assert "PATIENT_NOT_FOUND" not in error_codes(resp)
 
 
 def test_patient_linked_to_two_practices_can_be_submitted_by_either(client):

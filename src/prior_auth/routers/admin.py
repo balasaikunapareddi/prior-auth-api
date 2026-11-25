@@ -5,6 +5,7 @@ from sqlalchemy.orm import Session
 
 from ..auth import require_role
 from ..database import get_session
+from ..errors import ERROR_RESPONSES
 from ..models import User
 from ..schemas import ReassignInput, RequestResponse, ReviewerWorkloadResponse
 from ..services import review
@@ -13,7 +14,7 @@ from ..services.helpers import to_response
 router = APIRouter(tags=["admin"])
 
 
-@router.post("/requests/{request_id}/reassign", response_model=RequestResponse)
+@router.post("/requests/{request_id}/reassign", response_model=RequestResponse, responses=ERROR_RESPONSES)
 def reassign(
     request_id: str,
     payload: ReassignInput,
@@ -26,7 +27,7 @@ def reassign(
     return to_response(request)
 
 
-@router.get("/admin/reviewers/workload", response_model=list[ReviewerWorkloadResponse])
+@router.get("/admin/reviewers/workload", response_model=list[ReviewerWorkloadResponse], responses=ERROR_RESPONSES)
 def workload(
     user: User = Depends(require_role("admin")),
     session: Session = Depends(get_session),

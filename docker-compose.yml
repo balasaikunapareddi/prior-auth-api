@@ -1,9 +1,12 @@
+# Dev-only credentials. The default password is for local development;
+# override it with a POSTGRES_PASSWORD in your environment (or a .env
+# file) before this goes anywhere shared.
 services:
   db:
     image: postgres:16
     environment:
       POSTGRES_USER: prior_auth
-      POSTGRES_PASSWORD: prior_auth
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-prior_auth}
       POSTGRES_DB: prior_auth
     ports:
       - "5432:5432"
@@ -21,7 +24,7 @@ services:
       db:
         condition: service_healthy
     environment:
-      DATABASE_URL: postgresql+psycopg://prior_auth:prior_auth@db:5432/prior_auth
+      DATABASE_URL: postgresql+psycopg://prior_auth:${POSTGRES_PASSWORD:-prior_auth}@db:5432/prior_auth
     ports:
       - "8000:8000"
 

@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from ..auth import require_role
 from ..database import get_session
-from ..errors import not_found
+from ..errors import ERROR_RESPONSES, not_found
 from ..models import SubmissionAttempt, User
 from ..schemas import SubmissionAttemptResponse
 from ..services import support
@@ -33,7 +33,7 @@ def _to_response(a: SubmissionAttempt) -> SubmissionAttemptResponse:
     )
 
 
-@router.get("/support/attempts", response_model=list[SubmissionAttemptResponse])
+@router.get("/support/attempts", response_model=list[SubmissionAttemptResponse], responses=ERROR_RESPONSES)
 def list_attempts(
     patient_id: str | None = Query(None),
     practice_id: str | None = Query(None),
@@ -41,6 +41,8 @@ def list_attempts(
     error_code: str | None = Query(None, description="e.g. NO_ACTIVE_COVERAGE, UNITS_TOO_HIGH"),
     from_date: date | None = Query(None),
     to_date: date | None = Query(None),
+    limit: int = Query(50, ge=1, le=200, description="Page size (max 200)."),
+    offset: int = Query(0, ge=0, description="Rows to skip."),
     user: User = Depends(require_role("admin")),
     session: Session = Depends(get_session),
 ):
@@ -53,11 +55,13 @@ def list_attempts(
         error_code=error_code,
         from_date=from_date,
         to_date=to_date,
+        limit=limit,
+        offset=offset,
     )
     return [_to_response(a) for a in attempts]
 
 
-@router.get("/support/attempts/{attempt_id}", response_model=SubmissionAttemptResponse)
+@router.get("/support/attempts/{attempt_id}", response_model=SubmissionAttemptResponse, responses=ERROR_RESPONSES)
 def get_attempt(
     attempt_id: str,
     user: User = Depends(require_role("admin")),

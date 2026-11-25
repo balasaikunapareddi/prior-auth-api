@@ -102,5 +102,5 @@ def test_audit_visible_to_submitting_office_and_assigned_reviewer(client):
     request_id = _full_flow(client)
     assert client.get(f"/requests/{request_id}/audit", headers=OFFICE_HARBOR).status_code == 200
     assert client.get(f"/requests/{request_id}/audit", headers=REVIEWER_1).status_code == 200
-    # Another reviewer, not involved, cannot see it.
-    assert client.get(f"/requests/{request_id}/audit", headers=REVIEWER_3).status_code == 403
+    # Another reviewer, not involved, cannot see it (404, not 403).
+    assert client.get(f"/requests/{request_id}/audit", headers=REVIEWER_3).status_code == 404

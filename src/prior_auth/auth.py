@@ -16,6 +16,14 @@ Two things keep this honest despite being fake:
    A provider office can't promote itself to admin by editing the
    token, because the stored role wins.
 
+What it does NOT do: prove the caller is who they claim to be. The
+token is plain text and every seeded token is printed in the README,
+so anyone holding ``Bearer admin-1:admin`` *is* the admin. That is
+fine for the challenge (the spec mandates fake tokens), and a
+ship-blocker anywhere else. Before any non-challenge deployment,
+replace this with signed JWTs (HMAC secret from the environment,
+``exp``/``sub``/``role`` claims verified server-side) or opaque
+tokens stored hashed server-side — and delete the seeded tokens.
 There is no sign-up or login endpoint, by design (see the challenge
 README). Every seeded user and their token is listed in the README.
 """

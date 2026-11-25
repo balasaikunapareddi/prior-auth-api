@@ -10,6 +10,7 @@ from ..schemas import (
     ProcedureMemberView,
     ProcedureResponse,
     RequestMemberView,
+    RequestQueueItem,
     RequestResponse,
 )
 
@@ -17,13 +18,14 @@ from ..schemas import (
 def derive_outcome(request: PriorAuthRequest) -> str:
     """Request-level outcome, derived from the procedures, never stored.
 
-    * no decisions yet -> "pending"
+    * any procedure still undecided -> "pending" (a half-decided request
+      is pending, not "partially approved")
     * every procedure approved -> "approved"
     * every procedure denied -> "denied"
-    * anything in between -> "partially_approved"
+    * a mix of approvals and denials, all decided -> "partially_approved"
     """
     statuses = [p.status for p in request.procedures]
-    if not statuses or all(s == "pending" for s in statuses):
+    if not statuses or any(s == "pending" for s in statuses):
         return "pending"
     if all(s == "approved" for s in statuses):
         return "approved"
@@ -77,6 +79,12 @@ def to_response(request: PriorAuthRequest) -> RequestResponse:
     )
 
 
+def to_queue_item(request: PriorAuthRequest) -> RequestQueueItem:
+    """Queue view: everything the full view has except the clinical note."""
+    full = to_response(request)
+    return RequestQueueItem(**full.model_dump(exclude={"clinical_note"}))
+
+
 def to_member_view(request: PriorAuthRequest) -> RequestMemberView:
     """What a member sees: their request and whether each procedure was
     approved. No clinical note, no denial reasons, no actor IDs."""
@@ -93,7 +101,3 @@ def to_member_view(request: PriorAuthRequest) -> RequestMemberView:
         ],
         created_at=request.created_at,
     )
-
-
-def touch(request: PriorAuthRequest) -> None:
-    request.updated_at = clock.now_utc()

@@ -9,6 +9,14 @@ module is the search over that record.
 Searchable by: patient, practice, outcome (accepted/rejected), error
 code, and a date window. Admin-only — these records contain the raw
 payloads offices sent, including clinical notes.
+
+One known limitation: the ``error_code`` filter runs in Python,
+because the errors live in a JSON column and the portable SQL for
+"does this JSON array contain an object with this code" differs
+between SQLite and Postgres. At production scale this filter belongs
+in the database — a normalized ``attempt_errors`` table, or JSONB
+containment on Postgres. The other filters and the pagination run in
+SQL.
 """
 
 from datetime import date, datetime, time, timezone
@@ -27,8 +35,12 @@ def search_attempts(
     error_code: str | None = None,
     from_date: date | None = None,
     to_date: date | None = None,
+    limit: int = 50,
+    offset: int = 0,
 ) -> list[SubmissionAttempt]:
-    query = select(SubmissionAttempt).order_by(SubmissionAttempt.created_at.desc())
+    query = select(SubmissionAttempt).order_by(
+        SubmissionAttempt.created_at.desc(), SubmissionAttempt.id.desc()
+    )
     if patient_id:
         query = query.where(SubmissionAttempt.patient_id == patient_id)
     if practice_id:
@@ -41,11 +53,12 @@ def search_attempts(
     if to_date:
         end = datetime.combine(to_date, time.max, tzinfo=timezone.utc)
         query = query.where(SubmissionAttempt.created_at <= end)
-    attempts = list(session.execute(query).scalars())
     if error_code:
-        # Errors are stored as a JSON list of {code, ...}; filter in
-        # Python so this works identically on SQLite and Postgres.
+        # See the module docstring: filter in Python, then paginate.
+        attempts = list(session.execute(query).scalars())
         attempts = [
             a for a in attempts if any(e.get("code") == error_code for e in (a.errors or []))
         ]
-    return attempts
+        return attempts[offset : offset + limit]
+    query = query.limit(limit).offset(offset)
+    return list(session.execute(query).scalars())

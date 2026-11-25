@@ -27,7 +27,16 @@ docker compose up --build
 # API at http://localhost:8000, docs at http://localhost:8000/docs
 ```
 
-The API container seeds the database on startup.
+Then seed once, as a separate step (seeding is deliberately *not*
+part of container start — a start command that re-seeded could wipe
+live data; see `scripts/seed.py`):
+
+```bash
+docker compose run --rm api python scripts/seed.py
+```
+
+Check readiness at `GET /ready`: it answers 503 until the database
+has been seeded, so a fresh boot never silently serves 401s.
 
 ### Option B — local, no Docker
 
@@ -48,8 +57,12 @@ the models are identical on both.
 pytest
 ```
 
-89 tests, no Docker needed: the suite runs against an in-memory SQLite
-database through the same models and the same service code.
+125 tests, no Docker needed: the suite runs against an in-memory SQLite
+database through the same models and the same service code. Foreign
+keys are enforced in the tests (SQLite defaults them off), so the suite
+catches the orphaned-row bugs Postgres would reject. The Postgres path
+itself (docker-compose) is documented but not run in CI here — that is
+a known gap; see "Decisions and assumptions".
 
 ### Run the one-command demo
 
@@ -73,7 +86,14 @@ Authorization: Bearer <user_id>:<role>
 
 The user must exist in the database, and the role in the token must
 match the role stored for that user — an office can't promote itself to
-admin by editing the token. Seeded users:
+admin by editing the token. But anyone holding a token *is* that user:
+the token is plain text and every seeded token is printed below, so
+this scheme proves nothing about who is calling. That is fine for the
+challenge (the spec mandates fake tokens) and a ship-blocker anywhere
+else. Before any non-challenge deployment, replace it with signed JWTs
+(HMAC secret from the environment, `exp`/`sub`/`role` claims verified
+server-side) or opaque tokens stored hashed server-side — and delete
+the seeded tokens. Seeded users:
 
 | Token | Who |
 |---|---|
@@ -196,21 +216,113 @@ submission can fail for several independent reasons, and the API returns
 every error in one response, each with a `field`, a `code`, a `message`,
 and a `fix`. Fixing one thing and resubmitting to discover the next
 thing is the complaint the UM team quoted — the API shouldn't do that
-to offices.
+to offices. That includes the coverage check, which runs even when the
+date of service itself is invalid: coverage against the submitted date
+is still useful information, and suppressing it would hide a second
+problem until the next round trip.
+
+**Every error uses one envelope.** Auth failures, schema failures and
+domain failures all come back as
+`{"error": {"code", "message", "errors"?}}` — never a bare `{"detail":
+...}` from one layer and a different shape from another. The OpenAPI
+spec documents the 401/403/404/409/422 responses on every route, with
+the shared `ErrorEnvelope` model, and the token format is written into
+the API description so a partner can build from the docs alone.
+
+**A request you may not see returns 404, not 403.** A 403 would
+confirm the request exists, so a caller could enumerate request IDs by
+watching the status code. The same applies to audit trails, and to
+patient availability on submit: one error code
+(`PATIENT_NOT_AVAILABLE`) covers both "no such patient" and "not
+linked to your practice".
+
+**The conflict rule applies to reading, not just to deciding.** "A
+reviewer must never review a patient they treat" means they must never
+see the case at all: requests for patients they treat never appear in
+their queue, and reading the request or its audit trail returns 404.
+The queue view also never carries a clinical note — the note is visible
+only after claiming a case (and only if the reviewer doesn't treat that
+patient).
+
+**Claim, decide and reassign are atomic.** Each is a single conditional
+`UPDATE ... WHERE status = ...`, and the row count decides the outcome.
+Two reviewers racing for the same request get one 200 and one 409 —
+the loser never silently steals the claim, and two concurrent decisions
+can't both land. The conflict is re-checked at decide time too, in
+case a treating link was added after the claim.
 
 **Dates are judged in the practice's timezone, not the server's.** The
 offices are nationwide, Maine to Hawaii. A date of service that is still
 today in Honolulu is already yesterday in Portland, so "is this date in
 the past?" is answered in the submitting practice's local timezone
-(each practice stores an IANA timezone). "More than a year out" is
-today + 365 days in that same timezone. Dates of service are stored as
+(each practice stores an IANA timezone). "More than a year out" is one
+calendar year in that same timezone — the same date next year (Feb 29
+clamps to Feb 28), not a fixed 365 days. Dates of service are stored as
 plain dates; all timestamps are timezone-aware UTC.
 
 **The patient must have active coverage *on the date of service*, not
 today.** A patient whose coverage ends in June can still get a May
 procedure approved, and can't get a July one approved. Coverage is a
 window (`effective_from` → `effective_to`), and the check is "does a
-window contain the date of service?"
+window contain the date of service?" Overlapping windows — two plans,
+a renewal overlap — are routine, so the check asks whether *any*
+window covers the date rather than expecting exactly one.
+
+**Procedure codes are validated for shape only.** `72148` passes and
+`00000` passes too: there is no CPT/HCPCS/ICD-10 reference table in
+this service, so a code that doesn't exist anywhere can still be
+authorized. That is a real gap. The production version should validate
+against a reference table (or a code-list service) and return
+`INVALID_PROCEDURE_CODE` / `INVALID_DIAGNOSIS` for unknown codes.
+
+**The same procedure twice in one submission is rejected.** Two
+identical lines would double-authorize the same procedure and force
+two separate decisions for the same thing. Combine the units into one
+line (`DUPLICATE_PROCEDURE`).
+
+**The member view includes the diagnosis.** The spec's "per-procedure
+approval only" is about the decision, not about hiding the member's own
+diagnosis from them — the member view carries `diagnosis_icd10` because
+it's their own diagnosis on their own request. What it never carries is
+the clinical note, denial reasons, or internal actor IDs.
+
+**Seeding never wipes.** The seed inserts rows only when absent and
+touches nothing else, so re-running it (or restarting a container)
+cannot delete live requests or the audit trail. A destructive reset
+exists (`scripts/seed.py --wipe`, plus `PRIOR_AUTH_ALLOW_WIPE=1`) but
+is never the default and never runs at container start. The seeded
+"already decided" request carries its own submitted/claimed/decided
+audit events — a decided request with an empty audit trail would be
+exactly the failure this service exists to prevent.
+
+**The audit trail is append-only, and enforced — not just promised.**
+SQLAlchemy listeners raise on any update or delete of an audit row, and
+`docs/audit_trigger.sql` carries the equivalent Postgres trigger for
+anything that reaches the database outside this codebase. Audit events
+also carry time-ordered ULID ids, so ordering by `(created_at, id)` is
+deterministic even when several events share a timestamp.
+
+**List endpoints paginate.** `limit` (default 50, max 200) and
+`offset` on `GET /requests`, `GET /queue`, `GET /support/attempts` and
+the audit endpoint. One known limitation: the support `error_code`
+filter runs in Python, because the errors live in a JSON column and the
+portable SQL differs between SQLite and Postgres — at production scale
+that filter belongs in the database (a normalized table, or JSONB
+containment).
+
+**Schema failures are recorded for support too.** A submission that
+fails Pydantic validation (typo'd field, bad date format, empty
+procedures) used to leave no trace — and those are the failures a
+partner integration hits most often. They now return the same error
+envelope and are written to `submission_attempts` like any other
+rejection.
+
+**The Postgres path is documented, not yet exercised.** The suite runs
+on SQLite (foreign keys enforced), and the docker-compose Postgres
+setup is written but has not been run in this environment (no Docker
+available here). Before treating Postgres as verified, run the suite
+against it — the seed FK ordering, JSON handling and `ORDER BY` tie
+behaviour are exactly the places the two databases differ.
 
 **Offices see the denial reason; members never do.** The spec only
 explicitly hides notes and reasoning from members. The denial reason is
@@ -241,7 +353,9 @@ The spec describes an admin handing a claimed request to someone else.
 Letting an admin assign an unclaimed request directly is the same
 operation with the same checks (target must be a reviewer, must not
 treat the patient), and it's how a team lead actually clears a stuck
-queue. Documented here so it isn't a surprise.
+queue. Documented here so it isn't a surprise. Reassigning to the
+reviewer who already holds the request is a no-op: it returns the
+request unchanged and writes no audit event for a non-event.
 
 **Seed dates are relative to today.** Coverage windows and the two
 pre-seeded requests are computed from the current date, so the seed
@@ -269,6 +383,7 @@ Interactive docs at `/docs`. The short version:
 | Method | Path | Role | What it does |
 |---|---|---|---|
 | `GET` | `/health` | — | Liveness check |
+| `GET` | `/ready` | — | Readiness: DB reachable and seeded (503 until seeded) |
 | `POST` | `/requests` | provider office | Submit a request |
 | `GET` | `/requests` | any | List requests visible to you |
 | `GET` | `/requests/{id}` | any | Read one request (member view for members) |
@@ -302,11 +417,21 @@ agent before it was handed over. Concretely:
   All three were caught during testing and fixed — the member view is
   now a separate model that can't carry those fields, and seed dates are
   relative to today.
-- **What I checked myself:** the full test suite (89 tests) and the
+- **What I checked myself:** the full test suite (125 tests) and the
   end-to-end demo were run by hand, the API was started live and hit
   with curl, and the reviewer's findings were applied and re-tested
   before this was called done. Anything in here I couldn't verify is
   listed under "Known limits" in the handoff, not papered over.
+- **What the independent review caught:** the seed step wiped the
+  database on every container start (and would have crashed on Postgres
+  once audited work existed); overlapping coverage windows crashed
+  submissions with a 500; a treating reviewer could read the full case
+  file even though they couldn't claim it; schema-level rejections left
+  no support record; auth and schema errors used different envelopes;
+  the seeded decided request had an empty audit trail; and claim/decide
+  were check-then-act with no locking, so two simultaneous claims could
+  both succeed. All fixed, with a regression test per finding in
+  `tests/test_review_findings.py`.
 
 ## Project layout
 
@@ -317,13 +442,16 @@ prior-auth-api/
 │   ├── config.py          # DATABASE_URL (Postgres in compose, SQLite locally)
 │   ├── database.py        # engine + session dependency
 │   ├── clock.py           # injectable clock (date rules read from this)
+│   ├── ids.py             # time-ordered ULIDs (deterministic ordering)
 │   ├── auth.py            # fake bearer token: <user_id>:<role>
 │   ├── errors.py          # ApiError / ValidationErrors + handlers
-│   ├── models.py          # SQLAlchemy models
+│   ├── models.py          # SQLAlchemy models (audit is append-only)
 │   ├── schemas.py         # Pydantic in/out shapes (incl. member view)
-│   ├── seed_data.py       # synthetic seed data
+│   ├── seed_data.py       # synthetic seed data (insert-if-absent)
 │   ├── services/          # the rules: submissions, review, visibility, support
 │   └── routers/           # HTTP only: requests, queue, admin, support
+├── docs/
+│   └── audit_trigger.sql  # Postgres trigger: audit rows can't change
 ├── scripts/
 │   ├── seed.py            # seed the database
 │   └── demo.py            # one-command end-to-end demo (PASS/FAIL per step)

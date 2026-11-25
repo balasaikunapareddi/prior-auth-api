@@ -10,16 +10,20 @@ what"):
 * ``RequestMemberView`` — what a member sees: their request and whether
   each procedure was approved. No clinical note, no denial reasons, no
   internal actor IDs. Ever.
-* The queue serializer reuses ``RequestResponse`` without the note.
+* The queue serializer (``RequestQueueItem``) is the full view minus the
+  clinical note: a reviewer browsing the queue must not be able to read
+  a patient's clinical note for a case they will never be allowed to
+  claim (see the conflict rule in ``services/visibility.py``).
 
 Request bodies are deliberately strict: unknown fields are rejected
 (``extra="forbid"``), so a typo'd field name fails loudly instead of
-being silently ignored.
+being silently ignored. Numbers are strict too — ``units: true`` or
+``units: "1"`` is rejected rather than coerced to 1.
 """
 
 from datetime import date, datetime
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
 
 
 class ProcedureInput(BaseModel):
@@ -30,8 +34,8 @@ class ProcedureInput(BaseModel):
         description="CPT code (5 digits, e.g. 70553) or HCPCS code (one letter + 4 digits, e.g. J1100).",
         examples=["70553"],
     )
-    units: int = Field(..., description="Number of units requested. Must be at least 1.", examples=[1])
-    units_confirmed: bool = Field(
+    units: StrictInt = Field(..., description="Number of units requested. Must be at least 1.", examples=[1])
+    units_confirmed: StrictBool = Field(
         False,
         description=(
             "Set to true only if you have double-checked a units value over 30. "
@@ -58,6 +62,7 @@ class SubmitRequestInput(BaseModel):
     )
     clinical_note: str | None = Field(
         None,
+        max_length=2000,
         description="Optional clinical note. Internal only: members never see it.",
         examples=["Patient has failed 6 weeks of physical therapy."],
     )
@@ -67,9 +72,10 @@ class ProcedureDecisionInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     procedure_id: str
-    decision: str = Field(..., description="'approved' or 'denied'.")
+    decision: str = Field(..., description="'approved' or 'denied' (case-insensitive).")
     denial_reason: str | None = Field(
         None,
+        max_length=500,
         description="Required when denying. This is the reason the office sees.",
     )
 
@@ -126,6 +132,27 @@ class RequestResponse(BaseModel):
     updated_at: datetime
 
 
+class RequestQueueItem(BaseModel):
+    """What a reviewer sees in the queue: the full view minus the clinical
+    note. The note is only visible once a reviewer has claimed the case
+    (and only if they don't treat that patient)."""
+
+    id: str
+    patient_id: str
+    practice_id: str
+    submitted_by_user_id: str
+    diagnosis_icd10: str
+    date_of_service: date
+    status: str
+    outcome: str
+    claimed_by_user_id: str | None = None
+    decided_by_user_id: str | None = None
+    decided_at: datetime | None = None
+    procedures: list[ProcedureResponse]
+    created_at: datetime
+    updated_at: datetime
+
+
 class RequestMemberView(BaseModel):
     id: str
     patient_id: str
@@ -162,3 +189,16 @@ class ReviewerWorkloadResponse(BaseModel):
     reviewer_id: str
     reviewer_name: str
     open_claimed_requests: int
+
+
+class ErrorBody(BaseModel):
+    code: str
+    message: str
+    errors: list[dict] | None = None
+
+
+class ErrorEnvelope(BaseModel):
+    """The one error shape every endpoint returns, whatever the cause:
+    ``{"error": {"code", "message", "errors"?}}``."""
+
+    error: ErrorBody
