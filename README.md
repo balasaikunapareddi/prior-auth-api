@@ -1,6 +1,6 @@
 # Prior Authorization API — Oxbridge Health
 
-> Built for the [Oxbridge Health engineering challenge](https://github.com/rgavrilov5/prior-auth-api-challenge) (Roman Gavrilov, VP Engineering).
+> A prior-authorization API built to a strict spec: full validation with a fix for every error, a reviewer claim-and-decide queue, and an immutable audit trail.
 
 ## The problem
 
